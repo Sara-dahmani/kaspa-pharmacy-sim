@@ -5,8 +5,13 @@ Set in .env:
   KASPA_NETWORK     network id given by #help-desk (e.g. testnet-10)
   KASPA_RPC_URL     optional, a specific node (ws://host:port); otherwise the resolver is used
 
-TODO (Kaspa person): check method names against the official demo.py from
-https://docs.kaspa.org/integrate/getting-started — the Python SDK API may differ slightly.
+Checked against the installed `kaspa` SDK stubs: RpcClient(resolver, url, network_id),
+get_utxos_by_addresses({"addresses": [...]}) -> {"entries": [{address, outpoint{transactionId,index}, utxoEntry{amount}}]}.
+Amounts are in sompi (1 KAS = 100,000,000 sompi).
+
+Usage:
+  python kaspa_link/watch_payment.py --check     # test the connection + show current balance
+  python kaspa_link/watch_payment.py 25          # wait for a 25 KAS reimbursement
 """
 import asyncio
 import os
@@ -14,13 +19,34 @@ import os
 SOMPI_PER_KAS = 100_000_000
 
 
-async def wait_for_reimbursement(expected_kas: float, timeout_s: int = 120) -> dict:
+def _client():
     from kaspa import Resolver, RpcClient  # pip install kaspa
 
-    address = os.environ["PATIENT_ADDRESS"]
     network = os.getenv("KASPA_NETWORK", "testnet-10")
     url = os.getenv("KASPA_RPC_URL")
-    client = RpcClient(url=url, network_id=network) if url else RpcClient(resolver=Resolver(), network_id=network)
+    if url:
+        return RpcClient(url=url, network_id=network)
+    return RpcClient(resolver=Resolver(), network_id=network)
+
+
+async def check_connection() -> None:
+    client = _client()
+    await client.connect()
+    try:
+        info = await client.get_server_info()
+        print("Connected to", client.url, "| network:", info.get("networkId"), "| synced:", info.get("isSynced"))
+        address = os.getenv("PATIENT_ADDRESS")
+        if address:
+            resp = await client.get_utxos_by_addresses({"addresses": [address]})
+            total = sum(int(e["utxoEntry"]["amount"]) for e in resp.get("entries", []))
+            print(f"{address} holds {total / SOMPI_PER_KAS} KAS in {len(resp.get('entries', []))} UTXO(s)")
+    finally:
+        await client.disconnect()
+
+
+async def wait_for_reimbursement(expected_kas: float, timeout_s: int = 120) -> dict:
+    address = os.environ["PATIENT_ADDRESS"].strip()
+    client = _client()
     await client.connect()
 
     expected_sompi = int(expected_kas * SOMPI_PER_KAS)
@@ -56,4 +82,18 @@ async def wait_for_reimbursement(expected_kas: float, timeout_s: int = 120) -> d
 
 
 if __name__ == "__main__":
-    print(asyncio.run(wait_for_reimbursement(25.0)))
+    import sys
+
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+    except ImportError:
+        pass
+
+    if len(sys.argv) > 1 and sys.argv[1] == "--check":
+        asyncio.run(check_connection())
+    else:
+        kas = float(sys.argv[1]) if len(sys.argv) > 1 else 25.0
+        print(f"Waiting for {kas} KAS on {os.environ.get('PATIENT_ADDRESS')} ... send it now.")
+        print(asyncio.run(wait_for_reimbursement(kas)))
