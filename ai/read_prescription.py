@@ -2,10 +2,11 @@
 
 Uses any OpenAI-compatible API (OpenAI, Mistral, DeepSeek...). Set in .env:
   LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
-Without a key, returns a fixed fallback so the demo still runs.
+Without a key, parses the fictional prescription locally in demo mode.
 """
 import json
 import os
+import re
 
 PROMPT = """You read a FICTIONAL French prescription for an educational game.
 Return ONLY JSON with this shape:
@@ -17,20 +18,59 @@ The explanation is 2-3 simple sentences for a teenager. Do NOT compute totals.
 Prescription:
 """
 
-FALLBACK = {
-    "medicines": [
-        {"name": "Amoxicilline 1g", "quantity": 1, "unit_price": 10.0, "reimbursement_rate": 1.0},
-        {"name": "Crème cicatrisante", "quantity": 2, "unit_price": 15.0, "reimbursement_rate": 0.5},
-    ],
-    "explanation": "You pay the full price at the pharmacy first. "
-    "Health insurance then pays back part of it. What it doesn't pay back stays for you to pay.",
-}
+DEMO_PRODUCT_LINE = re.compile(
+    r"-\s+(?P<name>[^—]+?)\s*—\s*"
+    r"(?P<quantity>[0-9]+)\s+[^\s—]+\s*—\s*"
+    r"(?P<unit_price>[0-9]+,[0-9]{2})\s*€(?:\s+(?:le|la)\s+[^\s()]+)?\s*"
+    r"\(remboursée?\s+à\s+(?P<rate>[0-9]{1,3})\s*%\s+dans ce jeu\)"
+)
+
+
+def _read_demo_prescription(text: str) -> dict:
+    medicines = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line.startswith("-"):
+            continue
+
+        match = DEMO_PRODUCT_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(
+                f"Local demo mode could not read the product on line {line_number}. "
+                "Expected a name, quantity with unit, unit price with a decimal comma, "
+                "and a reimbursement percentage."
+            )
+
+        name = match["name"].strip()
+        quantity = int(match["quantity"])
+        rate = int(match["rate"])
+        if not name or quantity < 1 or rate > 100:
+            raise ValueError(
+                f"Invalid product on line {line_number} in local demo mode. "
+                "Use a product name, a positive quantity, and a reimbursement rate from 0 to 100%."
+            )
+
+        medicines.append({
+            "name": name,
+            "quantity": quantity,
+            "unit_price": float(match["unit_price"].replace(",", ".")),
+            "reimbursement_rate": rate / 100,
+        })
+
+    if not medicines:
+        raise ValueError("Local demo mode found no products. Start each product line with '- '.")
+
+    return {
+        "medicines": medicines,
+        "explanation": "This prescription was read in local demo mode. "
+        "You pay the full price first, and health insurance reimburses the share shown for each product.",
+    }
 
 
 def read_prescription(text: str) -> dict:
     key = os.getenv("LLM_API_KEY")
     if not key:
-        return FALLBACK
+        return _read_demo_prescription(text)
     from openai import OpenAI
 
     client = OpenAI(api_key=key, base_url=os.getenv("LLM_BASE_URL") or None)
